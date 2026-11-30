@@ -54,14 +54,20 @@
  *     q registers (one big loop spills to the stack and crackles)
  *   - no compares in the sample loops: max(0, x) is 0.5 * (x + |x|), clamps
  *     use two abs; GCC 10 turns vector compares into scalar code on ARM
- *   - pulses and saws are polyBLEP (stateless, safe under fast PWM), sines
- *     are refined parabolas, no tables, no divides in the sample loop,
- *     no libm, no memory allocation
+ *   - pulses and squares are naive saws whose jumps get a band-limited step
+ *     (minBLEP): a static 16-tap x 32-phase table made offline
+ *     (tools/gen_minblep.py -> core/minblep_table.h), added per lane in a
+ *     short scalar pass that only does work at a wrap. Folded harmonics stay
+ *     below -100 dBc on a high C (2-point polyBLEP: about -40 / -55 dBc).
+ *     Sines are refined parabolas, no divides in the sample loop, no libm,
+ *     no memory allocation
  *   - only the passes the current MODE needs run; KNOCK is skipped when off
  */
 
 #include <stdint.h>
 #include <string.h>
+
+#include "minblep_table.h"
 
 namespace dread {
 
@@ -187,11 +193,34 @@ template <class V> static DB_INLINE V sin2pi(V t) {
   return -s;
 }
 
-// polyBLEP rising saw, t in [0, 1), idt = 1 / phase increment
-template <class V> static DB_INLINE V blepSaw(V t, V idt) {
-  const V a = relu(1.f - t * idt);          // just after the wrap
-  const V b = relu(1.f - (1.f - t) * idt);  // just before it
-  return 2.f * t - 1.f + a * a - b * b;
+// Band-limited steps (minBLEP). A naive saw 2u - 1 jumps by -2 when its
+// phase u wraps. blepEdges() finds every wrap of one lane's phase in a block
+// (u0 = the phase before the block, u[i * N] = after sample i) and adds
+// amp x the jump's band-limited residual into that lane's correction buffer
+// b (stride N), the jump's exact time interpolated between table phases.
+// A phase running backwards (a fast PW change) is a jump of +2. Scalar and
+// branchy on purpose: it only works at a wrap.
+enum { kBlepTaps = kMinBlepTaps };
+static DB_INLINE void blepAdd(float *b, int N, float d, float before) {
+  float f = before * (float)kMinBlepPhases;
+  f = f < 0.f ? 0.f : f;
+  int q = (int)f;
+  if (q > kMinBlepPhases - 1) q = kMinBlepPhases - 1;
+  const float x = f - (float)q;
+  const float *r0 = kMinBlep[q], *r1 = kMinBlep[q + 1];
+  for (int k = 0; k < kBlepTaps; ++k) b[k * N] += d * (r0[k] + x * (r1[k] - r0[k]));
+}
+__attribute__((noinline, noclone)) static void blepEdges(float *b, int N, const float *u, float u0, float amp, int len) {
+  float up = u0;
+  for (int i = 0; i < len; ++i) {
+    const float uc = u[i * N];
+    const float dlt = uc - up;
+    if (dlt < -0.5f)
+      blepAdd(b + i * N, N, -2.f * amp, uc / (dlt + 1.f));
+    else if (dlt > 0.5f)
+      blepAdd(b + i * N, N, 2.f * amp, (1.f - uc) / (1.f - dlt));
+    up = uc;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -291,6 +320,8 @@ class Engine {
     }
     penv_ = kenv_ = z;
     dec_ = att_ = splat<V>(1.f);
+    pw_ = splat<V>(0.5f);
+    memset(B_, 0, sizeof B_);
     first_ = true;
   }
 
@@ -350,6 +381,7 @@ class Engine {
       lset(osy_, lane, 0.f);
       lset(att_, lane, 1.f);
       lfo_[lane] = 0.f;  // hoover PWM starts the same on every hit
+      for (int i = 0; i < kBlepTaps; ++i) lset(B_[i], lane, 0.f);  // no old step tails
     } else {
       if (legato && !retrig_) {
         jump_[lane] = true;  // new pitch, envelopes carry on
@@ -378,7 +410,7 @@ class Engine {
     const float fK = exp2f_fast(lK_ * (float)len);  // knock EG over this block
 
     // ---- control rate, per lane ----
-    V wEnd, idtEnd, tim, drv, chr, subl, idxEnd, wkEnd, pwEnd;
+    V wEnd, tim, drv, chr, subl, idxEnd, wkEnd, pwEnd;
     V fa1, fa2, fa3, da1, da2, da3, fb1, fb2, fb3, db1, db2, db3, fgain, cAv, crR, crQ, crIq;
     fa1 = fa2 = fa3 = da1 = da2 = da3 = fb1 = fb2 = fb3 = db1 = db2 = db3 = splat<V>(0.f);
     fgain = splat<V>(1.f);
@@ -398,7 +430,6 @@ class Engine {
       hRatio2 = exp2f_fast(cents * (1.f / 2400.f)) / hRatio1;  // osc 2 relative to osc 1
     }
     float anyKnock = 0.f;
-    const float hMax = maxf(hRatio2, 1.f);  // hoover osc 2 runs faster: its BLEP width
     for (int j = 0; j < N; ++j) {
       const float pe0 = lget(penv_, j);
       const float pe = pe0 * fP;
@@ -408,13 +439,11 @@ class Engine {
       float w = w0 * exp2f_fast(egInt_ * pe * (1.f / 12.f)) * hRatio1;
       w = clampf(w, 1e-5f, 0.24f);
       lset(wEnd, j, w);
-      lset(idtEnd, j, 1.f / (w * hMax));
       if (jump_[j]) {
         // new note: start this block at the top of the shape EG (the GROWL
         // index ramps up over the block instead, so legato hits don't click)
         const float ws = clampf(w0 * exp2f_fast(egInt_ * pe0 * (1.f / 12.f)) * hRatio1, 1e-5f, 0.24f);
         lset(w_, j, ws);
-        lset(idt_, j, 1.f / (ws * hMax));
         lset(wk_, j, clampf(w0 * 6.f, 350.f * kInvSR, 2400.f * kInvSR) * (1.f + 1.5f * lget(kenv_, j)));
         jump_[j] = false;
       }
@@ -514,7 +543,6 @@ class Engine {
 
     if (first_) {  // nothing to ramp from yet
       w_ = wEnd;
-      idt_ = idtEnd;
       tim_ = tim;
       idx_ = idxEnd;
       wk_ = wkEnd;
@@ -525,6 +553,7 @@ class Engine {
     }
 
     // ---- pass 1: phases ----
+    const V tPrev = t_, t2Prev = t2_, pwPrev = pw_;  // (for the band-limited steps)
     {
       V t = t_, ts = ts_, w = w_;
       const V winc = (wEnd - w) * invLen;
@@ -554,14 +583,24 @@ class Engine {
     switch (mode_) {
       case Params::kDread:
       case Params::kDonk: {
-        // band-limited square
-        V idt = idt_;
-        const V iinc = (idtEnd - idt) * invLen;
+        // band-limited square: saw(t) - saw(t + 1/2), its two jumps a
+        // band-limited step each
         for (int i = 0; i < len; ++i) {
-          idt += iinc;
           const V t = T_[i];
-          C_[i] = 0.8f * (blepSaw(t, idt) - blepSaw(fracp(t + 0.5f), idt));
+          T2_[i] = fracp(t + 0.5f);
         }
+        {
+          float *b = (float *)B_;
+          const float *t = (const float *)T_, *u = (const float *)T2_;
+          for (int j = 0; j < N; ++j) {
+            const float t0 = lget(tPrev, j);
+            float u0 = t0 + 0.5f;
+            u0 -= (float)(int32_t)u0;
+            blepEdges(b + j, N, t + j, t0, 0.8f, len);
+            blepEdges(b + j, N, u + j, u0, -0.8f, len);
+          }
+        }
+        for (int i = 0; i < len; ++i) C_[i] = 1.6f * (T_[i] - T2_[i]) + B_[i];
         // stage 1: resonant TPT SVF low-pass. The state is soft-limited:
         // DREAD squelches at +-10, DONK gets room for its much higher Q
         V s1 = s1_, s2 = s2_, c1 = fa1, c2 = fa2, c3 = fa3;
@@ -621,21 +660,44 @@ class Engine {
       }
       case Params::kHoover:
       default: {
-        V idt = idt_, pw = pw_;
-        const V iinc = (idtEnd - idt) * invLen;
-        const V pinc = (pwEnd - pw) * invLen;
+        // two pulses, saw(t) - saw(t + pw) each: four band-limited jumps
+        // (W_ is free after pass 1: it holds the pulses' second phases)
+        const V pinc = (pwEnd - pw_) * invLen;
+        V pw = pw_;
         for (int i = 0; i < len; ++i) {
-          idt += iinc;
           pw += pinc;
           const V ta = T_[i], tb = T2_[i];
-          const V p1 = blepSaw(ta, idt) - blepSaw(fracp(ta + pw), idt);
-          const V p2 = blepSaw(tb, idt) - blepSaw(fracp(tb + pw), idt);
-          C_[i] = 0.62f * (p1 + p2);
+          const V ua = fracp(ta + pw), ub = fracp(tb + pw);
+          C_[i] = 1.24f * (ta - ua + tb - ub);
+          W_[i] = ua;
         }
+        float *b = (float *)B_;
+        for (int j = 0; j < N; ++j) {
+          const float p0 = lget(pwPrev, j), ta0 = lget(tPrev, j), tb0 = lget(t2Prev, j);
+          float ua0 = ta0 + p0;
+          ua0 -= (float)(int32_t)ua0;
+          blepEdges(b + j, N, (const float *)T_ + j, ta0, 0.62f, len);
+          blepEdges(b + j, N, (const float *)W_ + j, ua0, -0.62f, len);
+          blepEdges(b + j, N, (const float *)T2_ + j, tb0, 0.62f, len);
+        }
+        pw = pw_;
+        for (int i = 0; i < len; ++i) {
+          pw += pinc;
+          W_[i] = fracp(T2_[i] + pw);
+        }
+        for (int j = 0; j < N; ++j) {
+          const float p0 = lget(pwPrev, j), tb0 = lget(t2Prev, j);
+          float ub0 = tb0 + p0;
+          ub0 -= (float)(int32_t)ub0;
+          blepEdges(b + j, N, (const float *)W_ + j, ub0, -0.62f, len);
+        }
+        for (int i = 0; i < len; ++i) C_[i] += B_[i];
         break;
       }
     }
-    idt_ = idtEnd;
+    // the band-limited steps' tails go on into the next block
+    memmove(B_, B_ + len, sizeof(V) * kBlepTaps);
+    memset(B_ + kBlepTaps, 0, sizeof(V) * len);
     pw_ = pwEnd;
     idx_ = idxEnd;
     tim_ = tim;
@@ -789,10 +851,13 @@ class Engine {
   V t_, t2_, ts_, tk_, mprev_, s1_, s2_, s3_, s4_, dcx_, dcy_, osx_, osy_, hold_, hacc_;
   V penv_, kenv_, dec_, att_;
   // ramp start values (end of the previous block)
-  V w_, idt_, tim_, idx_, wk_, pw_, drv_, sub_;
+  V w_, tim_, idx_, wk_, pw_, drv_, sub_;
 
   // scratch buffers for the passes
   V T_[kMaxBlock], T2_[kMaxBlock], S_[kMaxBlock], W_[kMaxBlock], C_[kMaxBlock];
+  // band-limited step corrections: this block's samples, then the tail that
+  // carries into the next block (lane-interleaved floats, see blepEdges)
+  V B_[kMaxBlock + kBlepTaps];
 };
 
 typedef Engine<float> DreadBass1;
