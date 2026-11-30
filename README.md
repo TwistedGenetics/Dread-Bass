@@ -84,7 +84,7 @@ For **Dred bass**, set EG Time to roughly the length of your notes (300 ms suits
 
 The DSP runs four voices at once in NEON lanes, in short passes that fit the Cortex-A7's registers (checked in the compiled assembly: no register spills in any sample loop). Only the current mode's passes run, the knock pass is skipped when Knock is 0, and a group of four voices with no sounding voice is skipped.
 
-On a desktop CPU, 8 voices take 7–9 µs per 64-sample buffer (1333 µs of audio); DONK and DREAD are the heaviest. The real number on the microKORG 2 is what DreadMtr shows. The unit is about 36 KB loaded (code + buffers), under the 48 KB oscillator limit.
+On a desktop CPU, 8 voices take 7–9 µs per 64-sample buffer (1333 µs of audio); DONK and DREAD are the heaviest. The real number on the microKORG 2 is what DreadMtr shows. The unit is about 45 KB loaded (code + buffers; the band-limited steps added about 6.5 KB), under the 48 KB oscillator limit.
 
 ## Sound quality notes
 
